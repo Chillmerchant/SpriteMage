@@ -1,4 +1,6 @@
-// SpriteMage Overhaul — modular SNES-style pixel editor
+// SpriteMage — style-preserving overhaul of the original SNES-style editor.
+// Keeps the classic left icon sidebar, tool cursors, and ARGB1555 identity
+// while adding modern editor reliability and features.
 #include <SDL2/SDL.h>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +18,7 @@
 #include "util/Color.h"
 #include "util/Geometry.h"
 #include "ui/BitmapFont.h"
+#include "ui/SidebarIcons.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -23,25 +26,135 @@
 
 namespace {
 
-// Layout constants (window pixels)
-constexpr int kSidebarW = 168;
-constexpr int kStatusH = 28;
-constexpr int kPaletteH = 56;
-constexpr int kBtn = 40;
-constexpr int kBtnPad = 4;
+// Classic SpriteMage layout (matches original 160×480 chrome scaled from 64×192 art)
+constexpr int kSidebarW = 160;
+constexpr int kStatusH = 22;
+constexpr int kPaletteH = 40;
+constexpr int kClassicSidebarH = 480; // original logical height for sidebar art
+constexpr int kBtn = 80;              // original button cell at scale 1
+constexpr int kGridCols = 2;
+constexpr int kGridRows = 6;
+
+// Action IDs for chrome buttons (not just tools)
+enum class ChromeAction : int {
+    None = 0,
+    Tool,
+    Weight,
+    Undo,
+    Redo,
+    New,
+    Open,
+    Save,
+    ExportPng,
+    Help,
+    ToggleGrid,
+    ToggleTileGrid,
+    ToggleShapeFill,
+};
+
+// Which custom pixel icon to stamp (empty classic slots + overflow tools)
+enum class IconId : int {
+    None = 0,
+    Redo,
+    Png,
+    Line,
+    Rect,
+    Ellipse,
+    Select,
+    Eyedropper,
+    Help,
+    TileGrid,
+};
+
+struct ChromeBtn {
+    SDL_Rect r{};                   // screen rect (scaled)
+    int col = 0, row = 0;           // grid cell if in classic grid (-1 = overflow)
+    bool inGrid = true;
+    ChromeAction action = ChromeAction::None;
+    sm::Tool tool = sm::Tool::Pen;
+    IconId icon = IconId::None;
+    const char* tip = "";
+};
+
+struct OwnedCursor {
+    SDL_Cursor* cursor = nullptr;
+    SDL_Surface* surface = nullptr;
+    std::vector<uint32_t> pixels; // keeps surface pixels alive
+    void free() {
+        if (cursor) { SDL_FreeCursor(cursor); cursor = nullptr; }
+        if (surface) { SDL_FreeSurface(surface); surface = nullptr; }
+        pixels.clear();
+    }
+};
+
+// Load .sm + .plt into ARGB1555 texture (for UI chrome)
+bool loadSmTexture(SDL_Renderer* ren, const char* smPath, const char* pltPath,
+                   SDL_Texture** outTex, int* outW, int* outH) {
+    sm::Document d;
+    sm::Palette pal;
+    if (!sm::io::loadSM(smPath, d)) return false;
+    if (!sm::io::loadPalette(pltPath, pal)) pal.ensureDefault();
+    d.palette = pal;
+    auto buf = d.buildPixelBuffer();
+    for (size_t i = 0; i < buf.size(); ++i)
+        if (d.pixels[i] == 0) buf[i] = 0;
+    SDL_Texture* tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB1555,
+        SDL_TEXTUREACCESS_STATIC, d.width, d.height);
+    if (!tex) return false;
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+    SDL_SetTextureScaleMode(tex, SDL_ScaleModeNearest);
+    SDL_UpdateTexture(tex, nullptr, buf.data(), d.width * 2);
+    *outTex = tex;
+    if (outW) *outW = d.width;
+    if (outH) *outH = d.height;
+    return true;
+}
+
+// Build a color cursor from .sm art (pixels owned by OwnedCursor)
+bool loadSmCursor(const char* smPath, const char* pltPath, int hotX, int hotY, OwnedCursor& out) {
+    out.free();
+    sm::Document d;
+    sm::Palette pal;
+    if (!sm::io::loadSM(smPath, d)) return false;
+    if (!sm::io::loadPalette(pltPath, pal)) pal.ensureDefault();
+    out.pixels.resize(static_cast<size_t>(d.width) * d.height);
+    for (int y = 0; y < d.height; ++y) {
+        for (int x = 0; x < d.width; ++x) {
+            uint8_t idx = d.get(x, y);
+            uint8_t r = 0, g = 0, b = 0, a = 0;
+            if (idx > 0 && idx < pal.size)
+                sm::argb1555_to_rgba8888(pal.color[idx], r, g, b, a);
+            // SDL color cursor expects RGBA8888 in platform order; use ABGR on little-endian via masks
+            out.pixels[y * d.width + x] =
+                (uint32_t(a) << 24) | (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
+        }
+    }
+    out.surface = SDL_CreateRGBSurfaceFrom(
+        out.pixels.data(), d.width, d.height, 32, d.width * 4,
+        0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
+    if (!out.surface) return false;
+    out.cursor = SDL_CreateColorCursor(out.surface, hotX, hotY);
+    return out.cursor != nullptr;
+}
 
 struct App {
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
     SDL_Texture* canvasTex = nullptr;
-    SDL_Texture* checkerTex = nullptr;
+    SDL_Texture* sidebarTex = nullptr;
+    int sidebarArtW = 64, sidebarArtH = 192;
+
+    // Custom pixel icons for empty classic slots + overflow tools
+    sm::icons::IconTex iconRedo, iconPng, iconLine, iconRect, iconEllipse;
+    sm::icons::IconTex iconSelect, iconEye, iconHelp, iconTile;
+
+    float uiScale = 1.0f; // scales classic 160×480 grid into available sidebar height
 
     sm::Document doc;
     sm::ToolState tools;
 
-    // View transform (canvas pixels → content area)
     float zoom = 8.0f;
-    float panX = 0.0f; // offset of canvas top-left in content area
+    float panX = 0.0f;
     float panY = 0.0f;
 
     bool running = true;
@@ -50,21 +163,20 @@ struct App {
     bool spaceDown = false;
     bool ctrl = false;
     bool shift = false;
-    bool alt = false;
     bool showGrid = true;
-    bool showTileGrid = true;
+    bool showTileGrid = false;
     bool shapePreview = false;
     int mouseX = 0, mouseY = 0;
     int lastPanMX = 0, lastPanMY = 0;
-    int canvasMX = 0, canvasMY = 0; // last canvas coords
+    int canvasMX = 0, canvasMY = 0;
     bool hoverCanvas = false;
-
-    int winW = 1024, winH = 720;
+    int winW = 960, winH = 640;
     bool verbose = false;
 
-    // UI button hit rects
-    struct Btn { SDL_Rect r; sm::Tool tool; const char* label; bool isToggle; int toggleId; };
-    std::vector<Btn> toolButtons;
+    std::vector<ChromeBtn> buttons;
+
+    OwnedCursor penCur, eraseCur, fillCur, sprayCur;
+    SDL_Cursor* defaultCur = nullptr;
 
     void log(const char* msg) { if (verbose) std::printf("%s\n", msg); }
 
@@ -79,6 +191,7 @@ struct App {
             std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
             return false;
         }
+        defaultCur = SDL_GetDefaultCursor();
 
         window = SDL_CreateWindow(
             "SpriteMage",
@@ -94,22 +207,40 @@ struct App {
         if (!renderer) return false;
         SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
 
-        // Checker texture 2x2
-        checkerTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
-            SDL_TEXTUREACCESS_STATIC, 2, 2);
-        uint32_t checks[4] = {
-            0xFF2A2A2A, 0xFF3A3A3A,
-            0xFF3A3A3A, 0xFF2A2A2A
-        };
-        SDL_UpdateTexture(checkerTex, nullptr, checks, 2 * 4);
-        SDL_SetTextureScaleMode(checkerTex, SDL_ScaleModeNearest);
+        // Classic chrome art
+        if (!loadSmTexture(renderer, "assets/sidebar.sm", "assets/default.plt",
+                           &sidebarTex, &sidebarArtW, &sidebarArtH)) {
+            loadSmTexture(renderer, "sidebar.sm", "default.plt",
+                          &sidebarTex, &sidebarArtW, &sidebarArtH);
+        }
+
+        // Pixel icons for empty slots (and optional overflow tools)
+        iconRedo.tex = sm::icons::makeRedo(renderer);
+        iconPng.tex = sm::icons::makePngExport(renderer);
+        iconLine.tex = sm::icons::makeLine(renderer);
+        iconRect.tex = sm::icons::makeRect(renderer);
+        iconEllipse.tex = sm::icons::makeEllipse(renderer);
+        iconSelect.tex = sm::icons::makeSelect(renderer);
+        iconEye.tex = sm::icons::makeEyedropper(renderer);
+        iconHelp.tex = sm::icons::makeHelp(renderer);
+        iconTile.tex = sm::icons::makeTileGrid(renderer);
+
+        // Tool cursors (hotspots match original)
+        loadSmCursor("assets/pen.sm", "assets/cursor.plt", 0, 15, penCur);
+        loadSmCursor("assets/erase.sm", "assets/cursor.plt", 6, 13, eraseCur);
+        loadSmCursor("assets/fill.sm", "assets/cursor.plt", 2, 14, fillCur);
+        loadSmCursor("assets/spray.sm", "assets/cursor.plt", 0, 3, sprayCur);
+        // fallbacks without assets/ prefix
+        if (!penCur.cursor) loadSmCursor("pen.sm", "cursor.plt", 0, 15, penCur);
+        if (!eraseCur.cursor) loadSmCursor("erase.sm", "cursor.plt", 6, 13, eraseCur);
+        if (!fillCur.cursor) loadSmCursor("fill.sm", "cursor.plt", 2, 14, fillCur);
+        if (!sprayCur.cursor) loadSmCursor("spray.sm", "cursor.plt", 0, 3, sprayCur);
 
         // Document
         if (argc >= 2 && argv[1][0] != '-') {
             if (!sm::io::loadSM(argv[1], doc)) {
-                if (!sm::io::loadPNG(argv[1], doc, true)) {
+                if (!sm::io::loadPNG(argv[1], doc, true))
                     doc.create(64, 64);
-                }
             }
             if (argc >= 3 && argv[2][0] != '-')
                 sm::io::loadPalette(argv[2], doc.palette);
@@ -127,77 +258,156 @@ struct App {
 
         rebuildCanvasTexture();
         centerView();
-        buildToolButtons();
+        buildButtons();
+        applyToolCursor();
         updateTitle();
         return true;
     }
 
     void shutdown() {
         if (canvasTex) SDL_DestroyTexture(canvasTex);
-        if (checkerTex) SDL_DestroyTexture(checkerTex);
+        if (sidebarTex) SDL_DestroyTexture(sidebarTex);
+        iconRedo.free(); iconPng.free(); iconLine.free(); iconRect.free();
+        iconEllipse.free(); iconSelect.free(); iconEye.free(); iconHelp.free(); iconTile.free();
+        penCur.free(); eraseCur.free(); fillCur.free(); sprayCur.free();
         if (renderer) SDL_DestroyRenderer(renderer);
         if (window) SDL_DestroyWindow(window);
         SDL_Quit();
     }
 
-    void buildToolButtons() {
-        toolButtons.clear();
-        const struct { sm::Tool t; const char* l; } items[] = {
-            {sm::Tool::Pen, "Pen"},
-            {sm::Tool::Eraser, "Eraser"},
-            {sm::Tool::Fill, "Fill"},
-            {sm::Tool::Spray, "Spray"},
-            {sm::Tool::Line, "Line"},
-            {sm::Tool::Rect, "Rect"},
-            {sm::Tool::Ellipse, "Ellipse"},
-            {sm::Tool::Select, "Select"},
-            {sm::Tool::Eyedropper, "Pick"},
+    void recomputeUiScale() {
+        int avail = std::max(1, winH - kStatusH);
+        // Fit classic 480px chrome; never scale up past 1 (letterbox below if taller)
+        uiScale = std::min(1.0f, static_cast<float>(avail) / static_cast<float>(kClassicSidebarH));
+    }
+
+    int cellPx() const {
+        return std::max(1, static_cast<int>(std::lround(kBtn * uiScale)));
+    }
+
+    int gridPixelH() const { return cellPx() * kGridRows; }
+
+    SDL_Rect cellRect(int col, int row) const {
+        const int cs = cellPx();
+        return {col * cs, row * cs, cs, cs};
+    }
+
+    void buildButtons() {
+        buttons.clear();
+        recomputeUiScale();
+
+        auto addTool = [&](int col, int row, sm::Tool t, const char* tip, IconId ic = IconId::None) {
+            ChromeBtn b;
+            b.col = col; b.row = row; b.inGrid = true;
+            b.r = cellRect(col, row);
+            b.action = ChromeAction::Tool;
+            b.tool = t;
+            b.icon = ic;
+            b.tip = tip;
+            buttons.push_back(b);
         };
-        int y = 8;
-        for (auto& it : items) {
-            Btn b;
-            b.r = {8, y, kSidebarW - 16, kBtn};
-            b.tool = it.t;
-            b.label = it.l;
-            b.isToggle = false;
-            b.toggleId = 0;
-            toolButtons.push_back(b);
-            y += kBtn + kBtnPad;
+        auto addAct = [&](int col, int row, ChromeAction a, const char* tip, IconId ic = IconId::None) {
+            ChromeBtn b;
+            b.col = col; b.row = row; b.inGrid = true;
+            b.r = cellRect(col, row);
+            b.action = a;
+            b.icon = ic;
+            b.tip = tip;
+            buttons.push_back(b);
+        };
+
+        // Full classic 2×6 — every slot filled
+        // Row 0–1: drawing tools (art already in sidebar.sm)
+        addTool(0, 0, sm::Tool::Pen, "Pen (P)");
+        addTool(1, 0, sm::Tool::Fill, "Fill (F)");
+        addTool(0, 1, sm::Tool::Spray, "Spray (S)");
+        addTool(1, 1, sm::Tool::Eraser, "Eraser (E)");
+        // Row 2: weight + grid
+        addAct(0, 2, ChromeAction::Weight, "Pixel-perfect (W)");
+        addAct(1, 2, ChromeAction::ToggleGrid, "Toggle pixel grid (G)");
+        // Row 3: undo + redo (redo glyph baked into sidebar.sm, mirror of undo)
+        addAct(0, 3, ChromeAction::Undo, "Undo (Ctrl+Z)");
+        addAct(1, 3, ChromeAction::Redo, "Redo (Ctrl+Y)");
+        // Row 4: PNG export (glyph baked into sidebar.sm) + new
+        addAct(0, 4, ChromeAction::ExportPng, "Export PNG (Ctrl+E)");
+        addAct(1, 4, ChromeAction::New, "New (Ctrl+N)");
+        // Row 5: save + open
+        addAct(0, 5, ChromeAction::Save, "Save (Ctrl+S)");
+        addAct(1, 5, ChromeAction::Open, "Open (Ctrl+O)");
+
+        // Overflow shape tools only when window is taller than classic chrome
+        int avail = winH - kStatusH;
+        int gridH = gridPixelH();
+        int room = avail - gridH;
+        if (room >= 40) {
+            const int iconS = std::min(36, std::max(28, room - 8));
+            const int pad = 4;
+            int y = gridH + pad;
+            const struct { sm::Tool t; IconId ic; const char* tip; } extra[] = {
+                {sm::Tool::Line, IconId::Line, "Line (L)"},
+                {sm::Tool::Rect, IconId::Rect, "Rect (R)"},
+                {sm::Tool::Ellipse, IconId::Ellipse, "Ellipse (O)"},
+                {sm::Tool::Select, IconId::Select, "Select (M)"},
+                {sm::Tool::Eyedropper, IconId::Eyedropper, "Eyedropper (I)"},
+            };
+            int n = 5;
+            int totalW = n * iconS + (n - 1) * 2;
+            int x = std::max(2, (kSidebarW - totalW) / 2);
+            for (auto& e : extra) {
+                ChromeBtn b;
+                b.inGrid = false;
+                b.col = b.row = -1;
+                b.r = {x, y, iconS, iconS};
+                b.action = ChromeAction::Tool;
+                b.tool = e.t;
+                b.icon = e.ic;
+                b.tip = e.tip;
+                buttons.push_back(b);
+                x += iconS + 2;
+            }
+            // Second overflow row: help + tile grid if space
+            if (room >= iconS + 48) {
+                int y2 = y + iconS + 4;
+                int bw = (kSidebarW - 12) / 2;
+                ChromeBtn help;
+                help.inGrid = false;
+                help.r = {4, y2, bw, iconS};
+                help.action = ChromeAction::Help;
+                help.icon = IconId::Help;
+                help.tip = "Help (H / F1)";
+                buttons.push_back(help);
+                ChromeBtn tile;
+                tile.inGrid = false;
+                tile.r = {8 + bw, y2, bw, iconS};
+                tile.action = ChromeAction::ToggleTileGrid;
+                tile.icon = IconId::TileGrid;
+                tile.tip = "Tile grid 8x8 (T)";
+                buttons.push_back(tile);
+            }
         }
-        // toggles
-        Btn g;
-        g.r = {8, y, kSidebarW - 16, 28};
-        g.tool = sm::Tool::Pen;
-        g.label = "Grid";
-        g.isToggle = true;
-        g.toggleId = 1;
-        toolButtons.push_back(g);
-        y += 32;
-        Btn pp;
-        pp.r = {8, y, kSidebarW - 16, 28};
-        pp.tool = sm::Tool::Pen;
-        pp.label = "PixelPerfect";
-        pp.isToggle = true;
-        pp.toggleId = 2;
-        toolButtons.push_back(pp);
-        y += 32;
-        Btn fill;
-        fill.r = {8, y, kSidebarW - 16, 28};
-        fill.tool = sm::Tool::Pen;
-        fill.label = "ShapeFill";
-        fill.isToggle = true;
-        fill.toggleId = 3;
-        toolButtons.push_back(fill);
+    }
+
+    SDL_Texture* textureForIcon(IconId id) const {
+        switch (id) {
+        case IconId::Redo: return iconRedo.tex;
+        case IconId::Png: return iconPng.tex;
+        case IconId::Line: return iconLine.tex;
+        case IconId::Rect: return iconRect.tex;
+        case IconId::Ellipse: return iconEllipse.tex;
+        case IconId::Select: return iconSelect.tex;
+        case IconId::Eyedropper: return iconEye.tex;
+        case IconId::Help: return iconHelp.tex;
+        case IconId::TileGrid: return iconTile.tex;
+        default: return nullptr;
+        }
     }
 
     SDL_Rect contentRect() const {
         return {kSidebarW, 0, winW - kSidebarW, winH - kStatusH - kPaletteH};
     }
-
     SDL_Rect paletteRect() const {
         return {kSidebarW, winH - kStatusH - kPaletteH, winW - kSidebarW, kPaletteH};
     }
-
     SDL_Rect statusRect() const {
         return {0, winH - kStatusH, winW, kStatusH};
     }
@@ -209,10 +419,7 @@ struct App {
     }
 
     void rebuildCanvasTexture() {
-        if (canvasTex) {
-            SDL_DestroyTexture(canvasTex);
-            canvasTex = nullptr;
-        }
+        if (canvasTex) { SDL_DestroyTexture(canvasTex); canvasTex = nullptr; }
         canvasTex = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB1555,
             SDL_TEXTUREACCESS_STREAMING, doc.width, doc.height);
         SDL_SetTextureBlendMode(canvasTex, SDL_BLENDMODE_BLEND);
@@ -223,17 +430,14 @@ struct App {
     void uploadCanvas() {
         if (!canvasTex) return;
         auto buf = doc.buildPixelBuffer();
-        // Clear alpha bit for index 0 so blend works as transparent
-        for (size_t i = 0; i < buf.size(); ++i) {
+        for (size_t i = 0; i < buf.size(); ++i)
             if (doc.pixels[i] == 0) buf[i] = 0;
-        }
         SDL_UpdateTexture(canvasTex, nullptr, buf.data(), doc.width * 2);
     }
 
     void updateTitle() {
         std::string t = "SpriteMage";
         if (!doc.path.empty()) {
-            // basename
             auto pos = doc.path.find_last_of("/\\");
             t += " — ";
             t += (pos == std::string::npos) ? doc.path : doc.path.substr(pos + 1);
@@ -244,7 +448,18 @@ struct App {
         SDL_SetWindowTitle(window, t.c_str());
     }
 
-    // Map window mouse to canvas pixel. Returns false if outside canvas.
+    void applyToolCursor() {
+        SDL_Cursor* c = defaultCur;
+        switch (tools.current) {
+        case sm::Tool::Pen: c = penCur.cursor ? penCur.cursor : defaultCur; break;
+        case sm::Tool::Eraser: c = eraseCur.cursor ? eraseCur.cursor : defaultCur; break;
+        case sm::Tool::Fill: c = fillCur.cursor ? fillCur.cursor : defaultCur; break;
+        case sm::Tool::Spray: c = sprayCur.cursor ? sprayCur.cursor : defaultCur; break;
+        default: c = defaultCur; break;
+        }
+        if (c) SDL_SetCursor(c);
+    }
+
     bool screenToCanvas(int mx, int my, int& cx, int& cy) const {
         SDL_Rect c = contentRect();
         if (mx < c.x || my < c.y || mx >= c.x + c.w || my >= c.y + c.h)
@@ -286,13 +501,18 @@ struct App {
 
     void actionNew() {
         if (!confirmLoseChanges()) return;
-        char* w = tinyfd_inputBox("New image", "Width in pixels (8-1024):", "64");
+        char* w = tinyfd_inputBox("New image",
+            "Width in 8x8 tiles (1-128), like original SpriteMage:", "8");
         if (!w) return;
-        char* h = tinyfd_inputBox("New image", "Height in pixels (8-1024):", "64");
+        char* h = tinyfd_inputBox("New image",
+            "Height in 8x8 tiles (1-128):", "8");
         if (!h) return;
-        int iw = std::atoi(w), ih = std::atoi(h);
-        if (iw < 1 || ih < 1) return;
-        doc.create(iw, ih);
+        int tw = std::atoi(w), th = std::atoi(h);
+        if (tw < 1 || th < 1 || tw > 128 || th > 128) {
+            tinyfd_messageBox("Invalid size", "Tiles must be 1-128.", "ok", "error", 1);
+            return;
+        }
+        doc.createFromTiles(tw, th);
         tools.selection.clear();
         rebuildCanvasTexture();
         centerView();
@@ -327,8 +547,9 @@ struct App {
 
     void actionSave(bool saveAs) {
         std::string path = doc.path;
-        if (saveAs || path.empty() || path.size() < 4 ||
-            (path.substr(path.size() - 3) != ".sm" && path.substr(path.size() - 3) != ".SM")) {
+        bool isSm = path.size() >= 3 &&
+            (path.substr(path.size() - 3) == ".sm" || path.substr(path.size() - 3) == ".SM");
+        if (saveAs || path.empty() || !isSm) {
             const char* filters[] = {"*.sm"};
             char* p = tinyfd_saveFileDialog("Save SpriteMage", "sprite.sm", 1, filters, "SpriteMage");
             if (!p) return;
@@ -362,80 +583,72 @@ struct App {
         SDL_FreeSurface(surf);
     }
 
-    void actionSavePalette() {
-        const char* filters[] = {"*.plt"};
-        char* p = tinyfd_saveFileDialog("Save Palette", "palette.plt", 1, filters, "Palette");
-        if (!p) return;
-        sm::io::savePalette(p, doc.palette);
-    }
-
-    void actionOpenPalette() {
-        const char* filters[] = {"*.plt", "*.hex"};
-        char* p = tinyfd_openFileDialog("Open Palette", "", 2, filters, "Palette", 0);
-        if (!p) return;
-        std::string path(p);
-        sm::Palette pal;
-        bool ok = false;
-        if (path.size() >= 4 && (path.substr(path.size() - 4) == ".hex" || path.substr(path.size() - 4) == ".HEX"))
-            ok = sm::io::loadHexPalette(path, pal);
-        else
-            ok = sm::io::loadPalette(path, pal);
-        if (!ok) {
-            tinyfd_messageBox("Open failed", "Could not load palette.", "ok", "error", 1);
-            return;
-        }
-        doc.palette = pal;
-        uploadCanvas();
-        doc.dirty = true;
-        updateTitle();
-    }
-
     void showHelp() {
         const char* msg =
-            "SpriteMage Overhaul — Keybinds\n\n"
+            "SpriteMage — Keybinds (classic + new)\n\n"
             "P Pen   E Eraser   F Fill   S Spray\n"
             "L Line   R Rect   O Ellipse   M Select   I Eyedropper\n"
+            "W Pixel-perfect stroke   G Pixel grid   T Tile grid\n"
             "Right-click: sample color\n"
             "Middle-drag / Space-drag: pan\n"
-            "Wheel: zoom toward cursor\n"
+            "Wheel: zoom toward cursor (brush size over sidebar)\n"
             "Ctrl+Z undo   Ctrl+Y / Ctrl+Shift+Z redo\n"
             "Ctrl+S save   Ctrl+Shift+S save as\n"
-            "Ctrl+O open   Ctrl+N new\n"
-            "Ctrl+E export PNG   Ctrl+B export BMP\n"
-            "Ctrl+C/X/V copy/cut/paste selection\n"
-            "Delete: clear selection\n"
-            "H/V: flip horizontal/vertical\n"
-            "Ctrl+R: rotate 90 CW\n"
-            "[ ] brush size   G grid   W pixel-perfect\n"
-            "1-9 / 0: palette colors   Shift+click shape: filled\n"
-            "H or F1: this help";
+            "Ctrl+O open   Ctrl+N new (tile size, classic)\n"
+            "Ctrl+E export PNG (also sidebar slot next to New)\n"
+            "Ctrl+Y redo (sidebar slot next to Undo)\n"
+            "Ctrl+B export BMP\n"
+            "Ctrl+C/X/V copy/cut/paste   Delete clear selection\n"
+            "Shift+H / Shift+V flip   Ctrl+R rotate 90\n"
+            "[ ] brush size   0-9 palette   H / F1 help";
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_INFORMATION, "Help", msg, window);
     }
 
-    void handleToolButton(const Btn& b) {
-        if (b.isToggle) {
-            if (b.toggleId == 1) showGrid = !showGrid;
-            if (b.toggleId == 2) tools.pixelPerfect = !tools.pixelPerfect;
-            if (b.toggleId == 3) tools.shapeFilled = !tools.shapeFilled;
-            return;
+    void handleChrome(const ChromeBtn& b) {
+        switch (b.action) {
+        case ChromeAction::Tool:
+            tools.current = b.tool;
+            if (b.tool == sm::Tool::Eraser) tools.color = 0;
+            else if (tools.color == 0 && b.tool != sm::Tool::Eyedropper) tools.color = 1;
+            applyToolCursor();
+            break;
+        case ChromeAction::Weight:
+            tools.pixelPerfect = !tools.pixelPerfect;
+            break;
+        case ChromeAction::Undo:
+            if (doc.undo()) { uploadCanvas(); updateTitle(); }
+            break;
+        case ChromeAction::Redo:
+            if (doc.redo()) { uploadCanvas(); updateTitle(); }
+            break;
+        case ChromeAction::New: actionNew(); break;
+        case ChromeAction::Open: actionOpen(); break;
+        case ChromeAction::Save: actionSave(false); break;
+        case ChromeAction::ExportPng: actionExportPNG(); break;
+        case ChromeAction::Help: showHelp(); break;
+        case ChromeAction::ToggleGrid: showGrid = !showGrid; break;
+        case ChromeAction::ToggleTileGrid: showTileGrid = !showTileGrid; break;
+        case ChromeAction::ToggleShapeFill: tools.shapeFilled = !tools.shapeFilled; break;
+        default: break;
         }
-        tools.current = b.tool;
-        if (b.tool == sm::Tool::Eraser) tools.color = 0;
-        else if (tools.color == 0 && b.tool != sm::Tool::Eyedropper) tools.color = 1;
+    }
+
+    const ChromeBtn* hitButton(int mx, int my) const {
+        for (auto& b : buttons) {
+            if (mx >= b.r.x && mx < b.r.x + b.r.w && my >= b.r.y && my < b.r.y + b.r.h)
+                return &b;
+        }
+        return nullptr;
     }
 
     void onMouseDown(const SDL_MouseButtonEvent& e) {
         mouseX = e.x; mouseY = e.y;
 
-        // Sidebar buttons
         if (e.button == SDL_BUTTON_LEFT && e.x < kSidebarW) {
-            for (auto& b : toolButtons) {
-                if (e.x >= b.r.x && e.x < b.r.x + b.r.w && e.y >= b.r.y && e.y < b.r.y + b.r.h) {
-                    handleToolButton(b);
-                    return;
-                }
+            if (const ChromeBtn* b = hitButton(e.x, e.y)) {
+                handleChrome(*b);
+                return;
             }
-            // File buttons area bottom of sidebar
             return;
         }
 
@@ -449,6 +662,7 @@ struct App {
                 tools.color = static_cast<uint8_t>(idx);
                 if (idx == 0) tools.current = sm::Tool::Eraser;
                 else if (tools.current == sm::Tool::Eraser) tools.current = sm::Tool::Pen;
+                applyToolCursor();
             }
             return;
         }
@@ -466,6 +680,7 @@ struct App {
                 tools.color = doc.get(cx, cy);
                 if (tools.color == 0) tools.current = sm::Tool::Eraser;
                 else if (tools.current == sm::Tool::Eraser) tools.current = sm::Tool::Pen;
+                applyToolCursor();
             }
             return;
         }
@@ -473,13 +688,9 @@ struct App {
         if (e.button != SDL_BUTTON_LEFT) return;
         leftDown = true;
 
-        if (!screenToCanvas(e.x, e.y, cx, cy) &&
-            tools.current != sm::Tool::Select &&
-            tools.current != sm::Tool::Line &&
-            tools.current != sm::Tool::Rect &&
-            tools.current != sm::Tool::Ellipse) {
-            // allow shapes to start slightly outside
-            if (!screenToCanvasClamped(e.x, e.y, cx, cy)) return;
+        bool onCanvas = screenToCanvas(e.x, e.y, cx, cy);
+        if (!onCanvas) {
+            screenToCanvasClamped(e.x, e.y, cx, cy);
             SDL_Rect c = contentRect();
             float lx = (e.x - c.x - panX) / zoom;
             float ly = (e.y - c.y - panY) / zoom;
@@ -487,8 +698,6 @@ struct App {
                 leftDown = false;
                 return;
             }
-        } else if (!screenToCanvas(e.x, e.y, cx, cy)) {
-            screenToCanvasClamped(e.x, e.y, cx, cy);
         }
 
         tools.startX = tools.lastX = tools.lastPlotX = cx;
@@ -517,6 +726,7 @@ struct App {
         case sm::Tool::Eyedropper:
             sm::applyToolPoint(doc, tools, cx, cy);
             if (tools.color != 0) tools.current = sm::Tool::Pen;
+            applyToolCursor();
             tools.drawing = false;
             leftDown = false;
             break;
@@ -537,10 +747,7 @@ struct App {
             return;
         }
         if (e.button != SDL_BUTTON_LEFT) return;
-
-        if (middleDown && spaceDown) {
-            middleDown = false;
-        }
+        if (middleDown && spaceDown) middleDown = false;
 
         int cx, cy;
         screenToCanvasClamped(e.x, e.y, cx, cy);
@@ -588,6 +795,13 @@ struct App {
         hoverCanvas = screenToCanvas(e.x, e.y, cx, cy);
         if (hoverCanvas) { canvasMX = cx; canvasMY = cy; }
 
+        // Cursor: default over sidebar, tool cursor on canvas
+        if (e.x < kSidebarW) {
+            if (defaultCur) SDL_SetCursor(defaultCur);
+        } else {
+            applyToolCursor();
+        }
+
         if (middleDown) {
             panX += (e.x - lastPanMX);
             panY += (e.y - lastPanMY);
@@ -604,7 +818,6 @@ struct App {
             sm::strokeTo(doc, tools, cx, cy);
             uploadCanvas();
         } else if (shapePreview) {
-            // preview handled in render
             tools.lastX = cx;
             tools.lastY = cy;
         }
@@ -612,7 +825,6 @@ struct App {
 
     void onWheel(const SDL_MouseWheelEvent& e) {
         if (mouseX < kSidebarW) {
-            // brush size
             if (e.y > 0) tools.size = std::min(64, tools.size + 1);
             else tools.size = std::max(1, tools.size - 1);
             return;
@@ -625,7 +837,6 @@ struct App {
         SDL_Keycode k = e.keysym.sym;
         if (k == SDLK_LCTRL || k == SDLK_RCTRL) ctrl = true;
         if (k == SDLK_LSHIFT || k == SDLK_RSHIFT) shift = true;
-        if (k == SDLK_LALT || k == SDLK_RALT) alt = true;
         if (k == SDLK_SPACE) spaceDown = true;
 
         if (ctrl) {
@@ -637,67 +848,80 @@ struct App {
             case SDLK_y:
                 if (doc.redo()) { uploadCanvas(); updateTitle(); }
                 return;
-            case SDLK_s:
-                actionSave(shift);
-                return;
-            case SDLK_o:
-                actionOpen();
-                return;
-            case SDLK_n:
-                actionNew();
-                return;
-            case SDLK_e:
-                actionExportPNG();
-                return;
-            case SDLK_b:
-                actionExportBMP();
-                return;
-            case SDLK_c:
-                sm::copySelection(doc, tools);
-                return;
+            case SDLK_s: actionSave(shift); return;
+            case SDLK_o: actionOpen(); return;
+            case SDLK_n: actionNew(); return;
+            case SDLK_e: actionExportPNG(); return;
+            case SDLK_b: actionExportBMP(); return;
+            case SDLK_c: sm::copySelection(doc, tools); return;
             case SDLK_x:
                 sm::cutSelection(doc, tools);
-                uploadCanvas();
-                updateTitle();
+                uploadCanvas(); updateTitle();
                 return;
             case SDLK_v: {
                 int cx = hoverCanvas ? canvasMX : 0;
                 int cy = hoverCanvas ? canvasMY : 0;
                 sm::pasteClipboard(doc, tools, cx, cy);
-                uploadCanvas();
-                updateTitle();
+                uploadCanvas(); updateTitle();
                 return;
             }
             case SDLK_r:
                 sm::rotateSelection(doc, tools);
-                uploadCanvas();
-                updateTitle();
+                uploadCanvas(); updateTitle();
                 return;
-            default:
-                break;
+            default: break;
             }
         }
 
         switch (k) {
-        case SDLK_p: tools.current = sm::Tool::Pen; if (tools.color == 0) tools.color = 1; break;
-        case SDLK_e: tools.current = sm::Tool::Eraser; tools.color = 0; break;
-        case SDLK_f: tools.current = sm::Tool::Fill; if (tools.color == 0) tools.color = 1; break;
-        case SDLK_s: if (!ctrl) { tools.current = sm::Tool::Spray; if (tools.color == 0) tools.color = 1; } break;
-        case SDLK_l: tools.current = sm::Tool::Line; break;
-        case SDLK_r: if (!ctrl) tools.current = sm::Tool::Rect; break;
-        case SDLK_o: if (!ctrl) tools.current = sm::Tool::Ellipse; break;
-        case SDLK_m: tools.current = sm::Tool::Select; break;
-        case SDLK_i: tools.current = sm::Tool::Eyedropper; break;
+        case SDLK_p:
+            tools.current = sm::Tool::Pen;
+            if (tools.color == 0) tools.color = 1;
+            applyToolCursor();
+            break;
+        case SDLK_e:
+            tools.current = sm::Tool::Eraser;
+            tools.color = 0;
+            applyToolCursor();
+            break;
+        case SDLK_f:
+            tools.current = sm::Tool::Fill;
+            if (tools.color == 0) tools.color = 1;
+            applyToolCursor();
+            break;
+        case SDLK_s:
+            if (!ctrl) {
+                tools.current = sm::Tool::Spray;
+                if (tools.color == 0) tools.color = 1;
+                applyToolCursor();
+            }
+            break;
+        case SDLK_l: tools.current = sm::Tool::Line; applyToolCursor(); break;
+        case SDLK_r: if (!ctrl) { tools.current = sm::Tool::Rect; applyToolCursor(); } break;
+        case SDLK_o: if (!ctrl) { tools.current = sm::Tool::Ellipse; applyToolCursor(); } break;
+        case SDLK_m: tools.current = sm::Tool::Select; applyToolCursor(); break;
+        case SDLK_i: tools.current = sm::Tool::Eyedropper; applyToolCursor(); break;
         case SDLK_g: showGrid = !showGrid; break;
         case SDLK_t: showTileGrid = !showTileGrid; break;
         case SDLK_w: tools.pixelPerfect = !tools.pixelPerfect; break;
-        case SDLK_h: if (!ctrl) sm::flipSelectionH(doc, tools); uploadCanvas(); updateTitle(); break;
-        case SDLK_v: if (!ctrl) { sm::flipSelectionV(doc, tools); uploadCanvas(); updateTitle(); } break;
+        case SDLK_h:
+            if (shift) {
+                sm::flipSelectionH(doc, tools);
+                uploadCanvas(); updateTitle();
+            } else {
+                showHelp();
+            }
+            break;
+        case SDLK_v:
+            if (!ctrl && shift) {
+                sm::flipSelectionV(doc, tools);
+                uploadCanvas(); updateTitle();
+            }
+            break;
         case SDLK_DELETE:
         case SDLK_BACKSPACE:
             sm::deleteSelection(doc, tools);
-            uploadCanvas();
-            updateTitle();
+            uploadCanvas(); updateTitle();
             break;
         case SDLK_ESCAPE:
             tools.selection.clear();
@@ -726,6 +950,7 @@ struct App {
                 tools.color = static_cast<uint8_t>(idx);
                 if (idx == 0) tools.current = sm::Tool::Eraser;
                 else if (tools.current == sm::Tool::Eraser) tools.current = sm::Tool::Pen;
+                applyToolCursor();
             }
             break;
         }
@@ -738,79 +963,73 @@ struct App {
         SDL_Keycode k = e.keysym.sym;
         if (k == SDLK_LCTRL || k == SDLK_RCTRL) ctrl = false;
         if (k == SDLK_LSHIFT || k == SDLK_RSHIFT) shift = false;
-        if (k == SDLK_LALT || k == SDLK_RALT) alt = false;
-        if (k == SDLK_SPACE) {
-            spaceDown = false;
-            if (!middleDown) { /* ok */ }
-        }
+        if (k == SDLK_SPACE) spaceDown = false;
+    }
+
+    void drawIconInRect(IconId id, const SDL_Rect& cell, int insetPct = 18) {
+        SDL_Texture* t = textureForIcon(id);
+        if (!t || cell.w < 8 || cell.h < 8) return;
+        int inset = std::max(2, (cell.w * insetPct) / 100);
+        SDL_Rect dst{cell.x + inset, cell.y + inset, cell.w - inset * 2, cell.h - inset * 2};
+        // Keep square glyph centered
+        int side = std::min(dst.w, dst.h);
+        dst.x = cell.x + (cell.w - side) / 2;
+        dst.y = cell.y + (cell.h - side) / 2;
+        dst.w = dst.h = side;
+        SDL_RenderCopy(renderer, t, nullptr, &dst);
     }
 
     void drawSidebar() {
+        recomputeUiScale();
+
+        // Classic black chrome
         SDL_Rect side{0, 0, kSidebarW, winH - kStatusH};
-        SDL_SetRenderDrawColor(renderer, 32, 34, 40, 255);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderFillRect(renderer, &side);
-        SDL_SetRenderDrawColor(renderer, 60, 64, 72, 255);
-        SDL_RenderDrawLine(renderer, kSidebarW - 1, 0, kSidebarW - 1, winH);
 
-        // crude text via rect labels — draw buttons
-        for (auto& b : toolButtons) {
-            bool active = !b.isToggle && tools.current == b.tool;
-            bool on = false;
-            if (b.isToggle) {
-                if (b.toggleId == 1) on = showGrid;
-                if (b.toggleId == 2) on = tools.pixelPerfect;
-                if (b.toggleId == 3) on = tools.shapeFilled;
+        // Original sidebar art scaled uniformly with the grid
+        const int gridH = gridPixelH();
+        if (sidebarTex) {
+            SDL_Rect dst{0, 0, kSidebarW, gridH};
+            SDL_RenderCopy(renderer, sidebarTex, nullptr, &dst);
+        }
+
+        // Active highlights + stamp custom icons into empty slots / overflow
+        for (auto& b : buttons) {
+            bool active = false;
+            if (b.action == ChromeAction::Tool && tools.current == b.tool) active = true;
+            if (b.action == ChromeAction::Weight && tools.pixelPerfect) active = true;
+            if (b.action == ChromeAction::ToggleGrid && showGrid) active = true;
+            if (b.action == ChromeAction::ToggleTileGrid && showTileGrid) active = true;
+
+            // Overflow buttons need a bezel (not part of sidebar.sm)
+            if (!b.inGrid) {
+                SDL_SetRenderDrawColor(renderer, active ? 48 : 20, active ? 44 : 20, active ? 16 : 20, 255);
+                SDL_RenderFillRect(renderer, &b.r);
+                SDL_SetRenderDrawColor(renderer, active ? 255 : 70, active ? 210 : 70, active ? 40 : 70, 255);
+                SDL_RenderDrawRect(renderer, &b.r);
             }
-            if (active || on)
-                SDL_SetRenderDrawColor(renderer, 70, 120, 200, 255);
-            else
-                SDL_SetRenderDrawColor(renderer, 48, 50, 58, 255);
-            SDL_RenderFillRect(renderer, &b.r);
-            SDL_SetRenderDrawColor(renderer, 90, 94, 104, 255);
-            SDL_RenderDrawRect(renderer, &b.r);
 
-            SDL_SetRenderDrawColor(renderer, 230, 232, 240, 255);
-            sm::drawText(renderer, b.r.x + 14, b.r.y + (b.r.h - 7) / 2, b.label, 1);
+            if (b.icon != IconId::None)
+                drawIconInRect(b.icon, b.r, b.inGrid ? 20 : 12);
 
             if (active) {
-                SDL_Rect chip{b.r.x + 4, b.r.y + 4, 6, b.r.h - 8};
-                uint8_t r, g, bl, a;
-                uint16_t col = (tools.color < doc.palette.size) ? doc.palette.color[tools.color] : 0;
-                sm::argb1555_to_rgba8888(col, r, g, bl, a);
-                SDL_SetRenderDrawColor(renderer, r, g, bl, 255);
-                SDL_RenderFillRect(renderer, &chip);
+                SDL_SetRenderDrawColor(renderer, 255, 220, 40, b.inGrid ? 70 : 100);
+                SDL_RenderFillRect(renderer, &b.r);
+                // re-draw icon above dim fill for readability
+                if (b.icon != IconId::None)
+                    drawIconInRect(b.icon, b.r, b.inGrid ? 20 : 12);
+                SDL_SetRenderDrawColor(renderer, 255, 220, 40, 230);
+                SDL_RenderDrawRect(renderer, &b.r);
             }
         }
 
-        // File action buttons
-        int y = winH - kStatusH - 160;
-        const char* labels[] = {"NEW", "OPEN", "SAVE", "PNG", "HELP"};
-        for (int i = 0; i < 5; ++i) {
-            SDL_Rect r{8, y + i * 30, kSidebarW - 16, 26};
-            SDL_SetRenderDrawColor(renderer, 48, 50, 58, 255);
-            SDL_RenderFillRect(renderer, &r);
-            SDL_SetRenderDrawColor(renderer, 90, 94, 104, 255);
-            SDL_RenderDrawRect(renderer, &r);
-            SDL_SetRenderDrawColor(renderer, 230, 232, 240, 255);
-            sm::drawText(renderer, r.x + 14, r.y + 9, labels[i], 1);
-        }
-        fileBtnY_ = y;
-    }
-    int fileBtnY_ = 0;
-
-    void handleFileButtons(int mx, int my) {
-        if (mx >= kSidebarW) return;
-        int y = fileBtnY_;
-        if (my < y) return;
-        int idx = (my - y) / 30;
-        if (idx < 0 || idx > 4) return;
-        if ((my - y) % 30 > 26) return;
-        switch (idx) {
-        case 0: actionNew(); break;
-        case 1: actionOpen(); break;
-        case 2: actionSave(false); break;
-        case 3: actionExportPNG(); break;
-        case 4: showHelp(); break;
+        // Weight indicator pip on classic W cell
+        if (tools.pixelPerfect) {
+            SDL_Rect cell = cellRect(0, 2);
+            SDL_Rect pip{cell.x + 4, cell.y + 4, std::max(6, cell.w / 8), std::max(6, cell.h / 8)};
+            SDL_SetRenderDrawColor(renderer, 80, 200, 120, 255);
+            SDL_RenderFillRect(renderer, &pip);
         }
     }
 
@@ -818,11 +1037,10 @@ struct App {
         SDL_Rect c = contentRect();
         SDL_RenderSetClipRect(renderer, &c);
 
-        // background
-        SDL_SetRenderDrawColor(renderer, 22, 22, 26, 255);
+        // Original dark canvas backdrop
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderFillRect(renderer, &c);
 
-        // canvas dest
         SDL_Rect dst{
             c.x + static_cast<int>(panX),
             c.y + static_cast<int>(panY),
@@ -830,33 +1048,27 @@ struct App {
             static_cast<int>(doc.height * zoom)
         };
 
-        // checkerboard
-        if (checkerTex) {
-            SDL_Rect src{0, 0, 2, 2};
-            // tile checker
-            int cw = std::max(1, static_cast<int>(zoom));
-            for (int y = 0; y < doc.height; ++y) {
-                for (int x = 0; x < doc.width; ++x) {
-                    SDL_Rect cell{
-                        dst.x + static_cast<int>(x * zoom),
-                        dst.y + static_cast<int>(y * zoom),
-                        static_cast<int>(std::ceil(zoom)),
-                        static_cast<int>(std::ceil(zoom))
-                    };
-                    bool dark = ((x + y) & 1) != 0;
-                    if (dark) SDL_SetRenderDrawColor(renderer, 42, 42, 48, 255);
-                    else SDL_SetRenderDrawColor(renderer, 58, 58, 64, 255);
-                    SDL_RenderFillRect(renderer, &cell);
-                }
+        // Checkerboard transparency (classic improvement over solid gray)
+        for (int y = 0; y < doc.height; ++y) {
+            for (int x = 0; x < doc.width; ++x) {
+                SDL_Rect cell{
+                    dst.x + static_cast<int>(x * zoom),
+                    dst.y + static_cast<int>(y * zoom),
+                    static_cast<int>(std::ceil(zoom)),
+                    static_cast<int>(std::ceil(zoom))
+                };
+                bool dark = ((x + y) & 1) != 0;
+                if (dark) SDL_SetRenderDrawColor(renderer, 0xEE, 0xEE, 0xEE, 255);
+                else SDL_SetRenderDrawColor(renderer, 0xCC, 0xCC, 0xCC, 255);
+                SDL_RenderFillRect(renderer, &cell);
             }
         }
 
         if (canvasTex)
             SDL_RenderCopy(renderer, canvasTex, nullptr, &dst);
 
-        // grids
         if (showGrid && zoom >= 4.0f) {
-            SDL_SetRenderDrawColor(renderer, 255, 255, 255, 28);
+            SDL_SetRenderDrawColor(renderer, 0, 0, 0, 40);
             for (int x = 0; x <= doc.width; ++x) {
                 int px = dst.x + static_cast<int>(x * zoom);
                 SDL_RenderDrawLine(renderer, px, dst.y, px, dst.y + dst.h);
@@ -867,7 +1079,7 @@ struct App {
             }
         }
         if (showTileGrid) {
-            SDL_SetRenderDrawColor(renderer, 100, 180, 255, 60);
+            SDL_SetRenderDrawColor(renderer, 40, 80, 160, 90);
             for (int x = 0; x <= doc.width; x += 8) {
                 int px = dst.x + static_cast<int>(x * zoom);
                 SDL_RenderDrawLine(renderer, px, dst.y, px, dst.y + dst.h);
@@ -878,7 +1090,6 @@ struct App {
             }
         }
 
-        // selection
         if (tools.selection.active) {
             auto& s = tools.selection;
             SDL_Rect sr{
@@ -893,7 +1104,6 @@ struct App {
             SDL_RenderFillRect(renderer, &sr);
         }
 
-        // shape preview
         if (shapePreview && tools.drawing) {
             int x0 = tools.startX, y0 = tools.startY, x1 = tools.lastX, y1 = tools.lastY;
             SDL_SetRenderDrawColor(renderer, 255, 255, 255, 180);
@@ -906,7 +1116,8 @@ struct App {
             if (tools.current == sm::Tool::Line) {
                 auto a = toS(x0, y0), b = toS(x1, y1);
                 SDL_RenderDrawLine(renderer, a.x, a.y, b.x, b.y);
-            } else if (tools.current == sm::Tool::Rect || tools.current == sm::Tool::Select) {
+            } else if (tools.current == sm::Tool::Rect || tools.current == sm::Tool::Select ||
+                       tools.current == sm::Tool::Ellipse) {
                 int ax = std::min(x0, x1), ay = std::min(y0, y1);
                 int bx = std::max(x0, x1), by = std::max(y0, y1);
                 SDL_Rect r{
@@ -916,20 +1127,10 @@ struct App {
                     static_cast<int>((by - ay + 1) * zoom)
                 };
                 SDL_RenderDrawRect(renderer, &r);
-            } else if (tools.current == sm::Tool::Ellipse) {
-                int ax = std::min(x0, x1), ay = std::min(y0, y1);
-                int bx = std::max(x0, x1), by = std::max(y0, y1);
-                SDL_Rect r{
-                    dst.x + static_cast<int>(ax * zoom),
-                    dst.y + static_cast<int>(ay * zoom),
-                    static_cast<int>((bx - ax + 1) * zoom),
-                    static_cast<int>((by - ay + 1) * zoom)
-                };
-                SDL_RenderDrawRect(renderer, &r); // approximate
             }
         }
 
-        // cursor brush outline
+        // Brush ghost — original used a 1px color cursor; we outline brush bounds
         if (hoverCanvas && (tools.current == sm::Tool::Pen || tools.current == sm::Tool::Eraser ||
                             tools.current == sm::Tool::Spray)) {
             int s = tools.size;
@@ -939,7 +1140,10 @@ struct App {
                 static_cast<int>(s * zoom),
                 static_cast<int>(s * zoom)
             };
-            SDL_SetRenderDrawColor(renderer, 255, 255, 255, 160);
+            uint8_t r, g, b, a;
+            uint16_t col = (tools.color < doc.palette.size) ? doc.palette.color[tools.color] : 0xFFFF;
+            sm::argb1555_to_rgba8888(col, r, g, b, a);
+            SDL_SetRenderDrawColor(renderer, r, g, b, 200);
             SDL_RenderDrawRect(renderer, &br);
         }
 
@@ -948,17 +1152,19 @@ struct App {
 
     void drawPalette() {
         SDL_Rect pr = paletteRect();
-        SDL_SetRenderDrawColor(renderer, 28, 30, 36, 255);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderFillRect(renderer, &pr);
+        SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
+        SDL_RenderDrawLine(renderer, pr.x, pr.y, pr.x + pr.w, pr.y);
+
         int n = std::max(1, static_cast<int>(doc.palette.size));
         int slotW = std::max(8, pr.w / n);
         for (int i = 0; i < doc.palette.size; ++i) {
-            SDL_Rect slot{pr.x + i * slotW, pr.y + 4, slotW - 2, pr.h - 8};
+            SDL_Rect slot{pr.x + i * slotW + 2, pr.y + 4, slotW - 4, pr.h - 8};
             if (i == 0) {
-                // transparent checker mini
-                SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
+                SDL_SetRenderDrawColor(renderer, 0xEE, 0xEE, 0xEE, 255);
                 SDL_RenderFillRect(renderer, &slot);
-                SDL_SetRenderDrawColor(renderer, 80, 80, 80, 255);
+                SDL_SetRenderDrawColor(renderer, 0x99, 0x99, 0x99, 255);
                 SDL_RenderDrawLine(renderer, slot.x, slot.y, slot.x + slot.w, slot.y + slot.h);
             } else {
                 uint8_t r, g, b, a;
@@ -969,25 +1175,26 @@ struct App {
             if (i == tools.color) {
                 SDL_SetRenderDrawColor(renderer, 255, 220, 40, 255);
                 SDL_RenderDrawRect(renderer, &slot);
+                SDL_Rect outer{slot.x - 1, slot.y - 1, slot.w + 2, slot.h + 2};
+                SDL_RenderDrawRect(renderer, &outer);
             }
         }
     }
 
     void drawStatus() {
         SDL_Rect sr = statusRect();
-        SDL_SetRenderDrawColor(renderer, 24, 26, 32, 255);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderFillRect(renderer, &sr);
-        SDL_SetRenderDrawColor(renderer, 60, 64, 72, 255);
+        SDL_SetRenderDrawColor(renderer, 60, 60, 60, 255);
         SDL_RenderDrawLine(renderer, 0, sr.y, winW, sr.y);
 
-        // Status drawn as colored indicators (no font atlas): use title + simple bars
-        // Encode info into window title already; draw color swatch + size bars
+        // Color swatch
         uint8_t r, g, b, a;
         uint16_t col = (tools.color < doc.palette.size) ? doc.palette.color[tools.color] : 0;
         sm::argb1555_to_rgba8888(col, r, g, b, a);
-        SDL_Rect sw{8, sr.y + 6, 16, 16};
+        SDL_Rect sw{6, sr.y + 3, 16, 16};
         if (tools.color == 0) {
-            SDL_SetRenderDrawColor(renderer, 40, 40, 40, 255);
+            SDL_SetRenderDrawColor(renderer, 0xEE, 0xEE, 0xEE, 255);
             SDL_RenderFillRect(renderer, &sw);
         } else {
             SDL_SetRenderDrawColor(renderer, r, g, b, 255);
@@ -996,55 +1203,23 @@ struct App {
         SDL_SetRenderDrawColor(renderer, 200, 200, 200, 255);
         SDL_RenderDrawRect(renderer, &sw);
 
-        // brush size indicator
-        int bw = std::min(100, tools.size * 4);
-        SDL_Rect bar{32, sr.y + 10, bw, 8};
-        SDL_SetRenderDrawColor(renderer, 70, 120, 200, 255);
-        SDL_RenderFillRect(renderer, &bar);
-
-        // zoom bar
-        int zw = static_cast<int>(zoom * 2);
-        SDL_Rect zbar{150, sr.y + 10, std::min(200, zw), 8};
-        SDL_SetRenderDrawColor(renderer, 100, 180, 120, 255);
-        SDL_RenderFillRect(renderer, &zbar);
-
-        // dirty
-        if (doc.dirty) {
-            SDL_Rect d{winW - 24, sr.y + 8, 12, 12};
-            SDL_SetRenderDrawColor(renderer, 220, 80, 60, 255);
-            SDL_RenderFillRect(renderer, &d);
-        }
-
-        // Update status via title subtitle using SDL — also set a tooltip-like title periodically
-        char buf[256];
+        char buf[192];
         std::snprintf(buf, sizeof(buf),
-            "SpriteMage%s | %s | %dx%d | xy %d,%d | color %d | size %d | zoom %.0f%% | undo %zu redo %zu%s",
-            doc.dirty ? " *" : "",
+            "%s  %dx%d  XY %d,%d  C%d  BR%d  Z%.0f%%%s%s%s%s",
             sm::toolName(tools.current),
             doc.width, doc.height,
             hoverCanvas ? canvasMX : -1, hoverCanvas ? canvasMY : -1,
             tools.color, tools.size, zoom * 100.0f,
-            doc.history.undoDepth(), doc.history.redoDepth(),
-            tools.pixelPerfect ? " | PP" : "");
-        // Keep filename in title — use status only when no path churn
-        static char last[256];
-        if (std::strcmp(last, buf) != 0) {
-            std::strncpy(last, buf, sizeof(last));
-            // Don't thrash title every frame with path — use secondary: set as window title base
-            std::string full = buf;
-            if (!doc.path.empty()) {
-                auto pos = doc.path.find_last_of("/\\");
-                full = (pos == std::string::npos ? doc.path : doc.path.substr(pos + 1));
-                if (doc.dirty) full += " *";
-                full += " — ";
-                full += buf;
-            }
-            SDL_SetWindowTitle(window, full.c_str());
-        }
+            tools.pixelPerfect ? "  PP" : "",
+            showGrid ? "  G" : "",
+            showTileGrid ? "  T8" : "",
+            doc.dirty ? "  *" : "");
+        SDL_SetRenderDrawColor(renderer, 220, 220, 220, 255);
+        sm::drawText(renderer, 28, sr.y + 7, buf, 1);
     }
 
     void render() {
-        SDL_SetRenderDrawColor(renderer, 20, 20, 24, 255);
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
         SDL_RenderClear(renderer);
         drawSidebar();
         drawCanvas();
@@ -1058,21 +1233,18 @@ struct App {
         while (running) {
             while (SDL_PollEvent(&e)) {
                 switch (e.type) {
-                case SDL_QUIT: {
+                case SDL_QUIT:
                     if (confirmLoseChanges()) running = false;
                     break;
-                }
                 case SDL_WINDOWEVENT:
                     if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
                         e.window.event == SDL_WINDOWEVENT_RESIZED) {
                         winW = e.window.data1;
                         winH = e.window.data2;
-                        buildToolButtons();
+                        buildButtons();
                     }
                     break;
                 case SDL_MOUSEBUTTONDOWN:
-                    if (e.button.x < kSidebarW && e.button.button == SDL_BUTTON_LEFT)
-                        handleFileButtons(e.button.x, e.button.y);
                     onMouseDown(e.button);
                     break;
                 case SDL_MOUSEBUTTONUP:
@@ -1099,14 +1271,10 @@ struct App {
     }
 };
 
-// Fix missing Tool alias in main
-using Tool = sm::Tool;
-
 } // namespace
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-    // Ensure assets resolve when launched from elsewhere: chdir to exe dir
     char path[MAX_PATH];
     if (GetModuleFileNameA(nullptr, path, MAX_PATH)) {
         std::string p(path);
@@ -1114,7 +1282,6 @@ int main(int argc, char** argv) {
         if (pos != std::string::npos) {
             p.resize(pos);
             SetCurrentDirectoryA(p.c_str());
-            // also try parent if in dist/
         }
     }
 #endif

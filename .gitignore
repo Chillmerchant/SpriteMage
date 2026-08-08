@@ -2,6 +2,8 @@ build/
 dist/
 *.o
 *.exe
+*.zip
+SpriteMage-Windows-Portable.zip
 tinyfiledialogs.c
 tinyfiledialogs.h
 .DS_Store

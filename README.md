@@ -1,40 +1,73 @@
-# SpriteMage (Overhaul Fork)
+# SpriteMage (Better Original)
 
-A SNES-inspired pixel art editor — local overhaul of [Eroseion/SpriteMage](https://github.com/Eroseion/SpriteMage).
+A style-preserving upgrade of [Eroseion/SpriteMage](https://github.com/Eroseion/SpriteMage) **v0.2.0-alpha**.
 
-**15 ARGB1555 colors + 1 transparent** per palette. Built for retro game sprites.
+Same SNES-inspired identity — **left pixel-art sidebar**, tool cursors, **15 ARGB1555 colors + 1 transparent**, native `.sm` / `.plt` — made reliable and more capable.
 
-> This fork keeps **SDL2 + C++** and rebuilds the app for reliability and modern editor features.  
-> It is **not** the original alpha release binary.
+> Someone who used the alpha should open this and think *“same SpriteMage, finally finished.”*
 
-## Features
+---
 
-- **Tools:** pen, eraser, fill, spray, line, rect, ellipse, select, eyedropper  
-- **History:** undo + redo (50 steps)  
-- **View:** pan (middle-mouse / Space-drag), zoom to cursor (wheel), pixel + 8×8 tile grids  
-- **Selection:** copy / cut / paste, delete, flip H/V, rotate 90°  
-- **I/O:** native `.sm` / `.plt`, Lospec `.hex` palettes, PNG import/export, BMP export  
-- **UX:** dirty-document prompts, docked palette strip, status in window title, checkerboard transparency  
+## Quick start (Windows) — download and run
 
-## Run (Windows)
+**You do not need to install a compiler.**
 
-```text
-dist\SpriteMage.exe
-```
+1. Download **`SpriteMage-Windows-Portable.zip`** from this repo’s **Releases**
+2. Unzip anywhere
+3. Double-click **`Run-SpriteMage.bat`**
 
-Or build:
+That launches SpriteMage with assets and DLLs included.  
+(You can also double-click `SpriteMage.exe` if everything stays in the same folder.)
+
+| File | Role |
+|------|------|
+| `Run-SpriteMage.bat` | One-click launcher (recommended) |
+| `SpriteMage.exe` | The editor |
+| `assets\` | Sidebar, cursors, palettes |
+| `*.dll` | SDL2 + runtime |
+
+---
+
+## What stayed
+
+- Classic left icon chrome (`sidebar.sm`) with active-tool highlight  
+- **Redo** and **Export PNG** slots use glyphs **baked into** `sidebar.sm` (same palette / bezel language as Undo and Save)  
+- Pen / fill / spray / erase cursors from original assets  
+- Weighted (pixel-perfect) strokes, right-click sample, tile-based New  
+- ARGB1555 palette discipline and `.sm` document format  
+
+## What got better
+
+- **Stable:** undo/redo (50), dirty-document prompts, safe coords under pan/zoom  
+- **View:** pan (middle / Space-drag), zoom to cursor, pixel + 8×8 tile grids, checkerboard transparency  
+- **Tools:** line, rect, ellipse, select, eyedropper (overflow when the window is tall)  
+- **Selection:** copy / cut / paste, flip (Shift+H / Shift+V), rotate (Ctrl+R)  
+- **I/O:** PNG import/export, BMP export, Lospec `.hex` palettes  
+- **UX:** docked palette strip, status bar, window title with filename + dirty `*`  
+- **Portable zip** — no MinGW required for end users  
+
+## Run from a git clone (developers)
 
 ```powershell
+# If dist already built:
+.\Run-SpriteMage.bat
+# or
+.\Get-SpriteMage.ps1
+
+# Build from source:
 .\build.ps1
 cd dist
-.\SpriteMage.exe
+.\Run-SpriteMage.bat
+
+# Make the portable zip for Releases:
+.\scripts\package-portable.ps1
 ```
 
-### Requirements to build
+### Build requirements (devs only)
 
 - MinGW-w64 (`g++`)
-- SDL2 devel (bundled under `third_party/SDL2` after setup)
-- Submodule: `depends/tinyfd` (tinyfiledialogs)
+- Bundled `third_party/SDL2`
+- Submodule `depends/tinyfd` (tinyfiledialogs)
 
 ## Keybinds
 
@@ -42,37 +75,34 @@ cd dist
 |-----|--------|
 | P / E / F / S | Pen / Eraser / Fill / Spray |
 | L / R / O / M / I | Line / Rect / Ellipse / Select / Eyedropper |
+| W | Pixel-perfect stroke |
+| G / T | Pixel grid / 8×8 tile grid |
 | Right-click | Sample color |
 | Middle-drag, Space-drag | Pan |
 | Wheel | Zoom (canvas) or brush size (over sidebar) |
 | [ ] | Brush size |
-| G / T | Toggle pixel grid / tile grid |
-| W | Pixel-perfect stroke mode |
 | Ctrl+Z / Ctrl+Y | Undo / Redo |
 | Ctrl+S / Ctrl+Shift+S | Save / Save As |
-| Ctrl+O / Ctrl+N | Open / New |
+| Ctrl+O / Ctrl+N | Open / New (tile size) |
 | Ctrl+E / Ctrl+B | Export PNG / BMP |
 | Ctrl+C / X / V | Copy / Cut / Paste |
-| H / V | Flip horizontal / vertical |
+| Shift+H / Shift+V | Flip horizontal / vertical |
 | Ctrl+R | Rotate 90° CW |
 | Delete | Clear selection |
 | 0–9 | Palette indices |
-| F1 / ? | Help |
+| **H** / F1 / ? | Help |
 
-## Project layout
+## Layout
 
 ```text
 src/           application + editor modules
-assets/        default palette + legacy icons
+assets/        original sidebar (with baked redo/png), cursors, default.plt
+scripts/       patch_sidebar_icons.py, package-portable.ps1
 third_party/   SDL2, stb
 depends/tinyfd file dialogs
 dist/          portable build output
 docs/FORMAT.md .sm / .plt specification
 ```
-
-## Original notice
-
-Upstream planned an FLTK rework. This fork deliberately improves the **SDL2** line with a modular architecture so it stays shippable and extensible (layers/animation still possible later).
 
 ## License
 

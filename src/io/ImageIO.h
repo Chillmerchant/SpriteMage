@@ -66,29 +66,49 @@ inline std::vector<uint8_t> decompressRLE_legacy(const std::vector<uint8_t>& byt
 }
 
 inline bool loadPalette(const std::string& path, Palette& pal) {
+    // Original SpriteMage writes size as decimal text via iostream (e.g. "16"),
+    // then 2 bytes per color. Support that plus a pure-binary single-byte size.
     std::ifstream file(path, std::ios::binary);
     if (!file) return false;
-    uint8_t size = 0;
-    file.read(reinterpret_cast<char*>(&size), 1);
-    if (!file || size == 0 || size > 16) return false;
-    pal.color.clear();
-    for (int i = 0; i < size; ++i) {
-        uint8_t hi = 0, lo = 0;
-        file.read(reinterpret_cast<char*>(&hi), 1);
-        file.read(reinterpret_cast<char*>(&lo), 1);
-        if (!file) return false;
-        uint16_t c = (uint16_t(hi) << 8) | lo;
-        pal.color.push_back(c);
+    std::vector<uint8_t> data((std::istreambuf_iterator<char>(file)),
+                              std::istreambuf_iterator<char>());
+    if (data.empty()) return false;
+
+    auto readColors = [&](size_t offset, int size) -> bool {
+        if (size <= 0 || size > 16) return false;
+        if (offset + static_cast<size_t>(size) * 2 > data.size()) return false;
+        pal.color.clear();
+        for (int i = 0; i < size; ++i) {
+            uint16_t c = (uint16_t(data[offset + i * 2]) << 8) | data[offset + i * 2 + 1];
+            pal.color.push_back(c);
+        }
+        pal.size = static_cast<uint16_t>(size);
+        return true;
+    };
+
+    // Text size path (original)
+    size_t i = 0;
+    while (i < data.size() && (data[i] == ' ' || data[i] == '\t' || data[i] == '\n' || data[i] == '\r'))
+        ++i;
+    if (i < data.size() && data[i] >= '0' && data[i] <= '9') {
+        int size = 0;
+        while (i < data.size() && data[i] >= '0' && data[i] <= '9') {
+            size = size * 10 + (data[i] - '0');
+            ++i;
+        }
+        if (readColors(i, size)) return true;
     }
-    pal.size = size;
-    return true;
+
+    // Binary size byte path
+    return readColors(1, data[0]);
 }
 
 inline bool savePalette(const std::string& path, const Palette& pal) {
+    // Match original: decimal size text + binary color pairs
     std::ofstream file(path, std::ios::binary);
     if (!file) return false;
-    uint8_t size = static_cast<uint8_t>(std::min<uint16_t>(pal.size, 16));
-    file.put(static_cast<char>(size));
+    int size = static_cast<int>(std::min<uint16_t>(pal.size, 16));
+    file << size;
     for (int i = 0; i < size; ++i) {
         uint16_t c = pal.color[i];
         file.put(static_cast<char>((c >> 8) & 0xFF));
