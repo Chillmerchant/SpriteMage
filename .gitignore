@@ -1,0 +1,8 @@
+build/
+dist/
+*.o
+*.exe
+tinyfiledialogs.c
+tinyfiledialogs.h
+.DS_Store
+*.user
